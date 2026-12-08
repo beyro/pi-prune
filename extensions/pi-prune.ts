@@ -11,8 +11,9 @@ const SUPERSEDED_MIN_TOKENS = 100;
 const THINK_MIN_TOKENS = 200;
 const ARGS_MIN_TOKENS = 50;
 const STALE_TOOLS: ReadonlySet<string> = new Set([
-	"read", "bash", "edit", "write", "web_fetch", "web_search", "grep", "glob", "find", "ls",
+	"read", "bash", "powershell", "edit", "write", "web_fetch", "web_search", "grep", "glob", "find", "ls",
 ]);
+const SHELL_TOOLS: ReadonlySet<string> = new Set(["bash", "powershell"]);
 const STUB_MARKER = "elided by /prune";
 const IMAGE_TOKENS = 1200;
 const STUB_OVERHEAD_TOKENS = 40;
@@ -844,12 +845,14 @@ function clearedArgsContent(raw: unknown[], callIds: Set<string>, entryId: strin
 	return { content, cleared };
 }
 
+// Replaces the whole content array with one text block, so image blocks in the
+// original result are dropped on purpose. /unprune restores them; prune_recall cannot.
 function stubText(info: MsgInfo): string {
 	const tokens = Math.round(info.tokens);
 	const digest = info.digest.replace(/\s+/g, " ");
 	const short = digest.length > 120 ? `${digest.slice(0, 120)}...` : digest;
-	if (info.toolName === "bash") {
-		return `[bash '${short}' ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok). Use prune_recall with this id for the original output.]`;
+	if (info.toolName && SHELL_TOOLS.has(info.toolName)) {
+		return `[${info.toolName} '${short}' ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok). Use prune_recall with this id for the original output.]`;
 	}
 	return `[${info.toolName ?? "tool"} ${short} ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok). Use prune_recall with this id for the original output.]`;
 }
@@ -1206,8 +1209,16 @@ export default function (pi: ExtensionAPI) {
 	let configPath = initial.path;
 	let lastAutoPruneAt = 0;
 	let alertLatched = false;
+	// Boundary drafts are returned to pi and may be discarded. A batch always
+	// writes one prune record, so counting records tells us whether it landed.
+	let pendingBatch: { recordsBefore: number } | null = null;
+	let planCache: { key: string; analysis: Analysis; plan: PrunePlan; sm: MutableSessionManager } | null = null;
 
 	clearIdleTimer();
+
+	const invalidatePlan = (): void => {
+		planCache = null;
+	};
 
 	const rawContent = (sm: MutableSessionManager) => (targetId: string): unknown =>
 		sm.getEntry(targetId)?.message?.content;
@@ -1231,12 +1242,18 @@ export default function (pi: ExtensionAPI) {
 		(pi.getSettings() as { compaction?: { reserveTokens?: number } }).compaction?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
 	const collectPlan = (ctx: ExtensionContext) => {
-		const projection = ctx.sessionManager.buildSessionProjection() as unknown as Projection;
 		const sm = ctx.sessionManager as unknown as MutableSessionManager;
+		// The projection walk is the expensive part of every decision. Any session
+		// mutation appends a branch entry, so branch length plus the protect window
+		// is a cheap and complete invalidation key.
+		const key = `${config.protectTurns}:${sm.getBranch().length}`;
+		if (planCache && planCache.key === key && planCache.sm === sm) return planCache;
+		const projection = ctx.sessionManager.buildSessionProjection() as unknown as Projection;
 		const analysis = buildAnalysis(projection, { protectTurns: config.protectTurns });
 		const projected = new Map((projection.entries as ProjectedEntry[]).map((pe) => [pe.sourceEntry.id, pe.messages?.[0]?.content]));
 		const plan = buildPrunePlan(analysis, rawContent(sm), (id) => projected.get(id));
-		return { analysis, plan, sm };
+		planCache = { key, analysis, plan, sm };
+		return planCache;
 	};
 
 	const triggerLabel = (trigger: AutoTrigger, analysis: Analysis, plan: PrunePlan, window: number): string => {
@@ -1258,9 +1275,17 @@ export default function (pi: ExtensionAPI) {
 		], "warning");
 	};
 
+	const countPruneRecords = (branch: { type: string; customType?: string }[]): number =>
+		branch.filter((entry) => entry.type === "custom" && entry.customType === PRUNE_RECORD).length;
+
 	const decide = (ctx: ExtensionContext, idle: boolean) => {
 		const { analysis, plan, sm } = collectPlan(ctx);
 		const window = windowOf(ctx);
+		// A discarded batch writes no record. Do not let it burn the cooldown.
+		if (pendingBatch) {
+			if (countPruneRecords(sm.getBranch()) <= pendingBatch.recordsBefore) lastAutoPruneAt = 0;
+			pendingBatch = null;
+		}
 		const decision = evaluateTriggers({
 			total: analysis.total,
 			window,
@@ -1280,11 +1305,13 @@ export default function (pi: ExtensionAPI) {
 		analysis: Analysis,
 		plan: PrunePlan,
 		window: number,
-		applied: number,
+		edits: number,
 		stats: PruneStats,
 		errors: string[],
+		queued = false,
 	): string[] => {
-		const lines = [`auto-prune (${triggerLabel(trigger, analysis, plan, window)}): ${applied} edits · ~${fmt(plan.netTokens)} tok pruned`];
+		const count = `${edits} edits${queued ? " queued" : ""}`;
+		const lines = [`auto-prune (${triggerLabel(trigger, analysis, plan, window)}): ${count} · ~${fmt(plan.netTokens)} tok pruned`];
 		const lifetime = formatPruneStats(stats);
 		if (lifetime) lines.push(lifetime);
 		lines.push("undo: /unprune");
@@ -1299,6 +1326,8 @@ export default function (pi: ExtensionAPI) {
 		const stats = withPendingBatch(collectPruneStats(sm.getBranch()), plan.netTokens, decision.auto);
 		const result = applyPrunePlan(sm, plan, decision.auto);
 		lastAutoPruneAt = Date.now();
+		pendingBatch = null;
+		invalidatePlan();
 		emit(ctx, autoPruneMessage(decision.auto, analysis, plan, window, result.applied, stats, result.errors));
 	};
 
@@ -1331,6 +1360,8 @@ export default function (pi: ExtensionAPI) {
 		configPath = fresh.path;
 		lastAutoPruneAt = 0;
 		alertLatched = false;
+		pendingBatch = null;
+		invalidatePlan();
 		if (fresh.warnings.length > 0) {
 			emit(ctx, fresh.warnings.map((warning) => `pi-prune config: ${warning}`), "warning");
 		}
@@ -1344,6 +1375,7 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_compact", () => {
 		alertLatched = false;
+		invalidatePlan();
 	});
 
 	pi.on("agent_settled", (_event, ctx) => {
@@ -1353,6 +1385,8 @@ export default function (pi: ExtensionAPI) {
 	for (const event of ["agent_start", "session_before_switch", "session_before_fork", "session_shutdown"] as const) {
 		pi.on(event, () => {
 			clearIdleTimer();
+			pendingBatch = null;
+			invalidatePlan();
 		});
 	}
 
@@ -1363,7 +1397,9 @@ export default function (pi: ExtensionAPI) {
 		if (!decision.auto || plan.edits.length === 0) return;
 		const stats = withPendingBatch(collectPruneStats(sm.getBranch()), plan.netTokens, decision.auto);
 		lastAutoPruneAt = Date.now();
-		emit(ctx, autoPruneMessage(decision.auto, analysis, plan, window, plan.edits.length, stats, []));
+		// pi applies these drafts after the handler returns, so report them as queued.
+		pendingBatch = { recordsBefore: countPruneRecords(sm.getBranch()) };
+		emit(ctx, autoPruneMessage(decision.auto, analysis, plan, window, plan.edits.length, stats, [], true));
 		return { entries: planToDrafts(plan, decision.auto) };
 	});
 
@@ -1444,6 +1480,7 @@ export default function (pi: ExtensionAPI) {
 				if (!ok) return;
 			}
 			const result = applyPrunePlan(sm, plan);
+			invalidatePlan();
 			const lines = [
 				`prune done: ${result.applied} edits${result.failed ? `, ${result.failed} failed` : ""} · ~${fmt(plan.netTokens)} tok pruned`,
 			];
@@ -1465,6 +1502,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const result = applyUnprune(sm, record);
+			invalidatePlan();
 			const lines = [
 				`unprune done: ${result.restored} restored${result.failed ? `, ${result.failed} failed` : ""} (record ${record.id})`,
 			];
@@ -1496,6 +1534,7 @@ export default function (pi: ExtensionAPI) {
 			return false;
 		}
 		config = parsed.config;
+		invalidatePlan();
 		armIdleTimer(ctx);
 		return true;
 	};

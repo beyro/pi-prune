@@ -1,4 +1,7 @@
 import fs from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
@@ -6,6 +9,10 @@ import {
 	applyPrunePlan, collectPruneStats, withPendingBatch, applyUnprune, planToDrafts, planCategoryRows,
 	defaultConfigRaw, readConfigObject, writeConfigFile, parseConfigArgs, applyConfigPatch,
 } from "../extensions/pi-prune.ts";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const TMPDIR = os.tmpdir();
+const tmpPath = (name) => join(TMPDIR, name);
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => {
@@ -50,19 +57,19 @@ check("key without a name throws", (() => { try { parseConfigArgs("=1"); return 
 const fromString = applyConfigPatch({ autoPrune: "broken" }, parseConfigArgs("autoPrune.contextPercent=80"));
 check("nested patch replaces a non-object autoPrune", fromString.autoPrune.contextPercent === 80);
 
-const missingLoad = loadConfig("/tmp/pi-prune-no-such-config.json");
+const missingLoad = loadConfig(tmpPath("pi-prune-no-such-config.json"));
 check("missing config loads defaults quietly", missingLoad.warnings.length === 0 && missingLoad.config.protectTurns === 2 && missingLoad.config.autoPrune === false);
-const brokenPath = "/tmp/pi-prune-broken-config.json";
+const brokenPath = tmpPath("pi-prune-broken-config.json");
 fs.writeFileSync(brokenPath, "{ not json");
 const brokenLoad = loadConfig(brokenPath);
 check("unreadable config warns and uses defaults", brokenLoad.warnings.length === 1 && brokenLoad.warnings[0].includes(brokenPath) && brokenLoad.config.autoPrune === false);
 fs.rmSync(brokenPath, { force: true });
-const nonObjectPath = "/tmp/pi-prune-non-object-config.json";
+const nonObjectPath = tmpPath("pi-prune-non-object-config.json");
 fs.writeFileSync(nonObjectPath, "[1,2]");
 check("readConfigObject rejects non-object JSON", (() => { try { readConfigObject(nonObjectPath); return false; } catch { return true; } })());
 fs.rmSync(nonObjectPath, { force: true });
 
-const configEditPath = "/tmp/pi-prune-config-edit.json";
+const configEditPath = tmpPath("pi-prune-config-edit.json");
 fs.rmSync(configEditPath, { force: true });
 const baseRaw = { protectTurns: 4, unknown: "keep" };
 const patchedRaw = applyConfigPatch(baseRaw, parseConfigArgs("protectTurns=3 autoPrune.contextPercent=85 autoPrune.idleMinutes=60"));
@@ -140,9 +147,9 @@ check("alert with nothing prunable", d.alert === true);
 
 // --- protectTurns ---
 
-execFileSync(process.execPath, ["test/make-fixture.mjs", "/tmp"], { cwd: new URL("..", import.meta.url).pathname, stdio: "pipe" });
-const tmp = "/tmp/pi-prune-config-e2e.jsonl";
-fs.copyFileSync("/tmp/pi-prune-fixture.jsonl", tmp);
+execFileSync(process.execPath, [join(ROOT, "test", "make-fixture.mjs"), TMPDIR], { cwd: ROOT, stdio: "pipe" });
+const tmp = tmpPath("pi-prune-config-e2e.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), tmp);
 const sm = SessionManager.open(tmp);
 const proj = sm.buildSessionProjection();
 const a0 = buildAnalysis(proj, { protectTurns: 0 });

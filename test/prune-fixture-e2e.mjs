@@ -14,6 +14,9 @@
  * Run: node test/prune-fixture-e2e.mjs
  */
 import fs from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { postPruneCompaction } from "./make-fixture.mjs";
@@ -21,7 +24,9 @@ import {
 	buildAnalysis, buildPrunePlan, planCategoryRows, applyPrunePlan, findLatestPruneRecord, applyUnprune, formatReport,
 } from "../extensions/pi-prune.ts";
 
-const TMP = "/tmp/pi-prune-fixture-e2e.jsonl";
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const TMPDIR = os.tmpdir();
+const TMP = join(TMPDIR, "pi-prune-fixture-e2e.jsonl");
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => {
@@ -30,8 +35,8 @@ const check = (name, cond, extra = "") => {
 };
 
 // --- build fixture fresh ---
-execFileSync(process.execPath, ["test/make-fixture.mjs", "/tmp"], { cwd: new URL("..", import.meta.url).pathname, stdio: "pipe" });
-fs.copyFileSync("/tmp/pi-prune-fixture.jsonl", TMP);
+execFileSync(process.execPath, [join(ROOT, "test", "make-fixture.mjs"), TMPDIR], { cwd: ROOT, stdio: "pipe" });
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), TMP);
 
 const sm = SessionManager.open(TMP);
 const rawContent = (id) => sm.getEntry(id)?.message?.content;

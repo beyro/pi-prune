@@ -5,6 +5,8 @@
  *   -> idempotency -> unprune -> verify byte-identical restoration.
  */
 import fs from "node:fs";
+import os from "node:os";
+import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import {
 	buildAnalysis, buildPrunePlan, applyPrunePlan, findLatestPruneRecord, applyUnprune,
@@ -12,7 +14,7 @@ import {
 
 const SRC = process.env.PI_SESSION_FILE;
 if (!SRC) throw new Error("PI_SESSION_FILE not set");
-const TMP = "/tmp/pi-prune-e2e-session.jsonl";
+const TMP = join(os.tmpdir(), "pi-prune-e2e-session.jsonl");
 fs.copyFileSync(SRC, TMP);
 
 const sm = SessionManager.open(TMP);

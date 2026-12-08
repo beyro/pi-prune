@@ -44,7 +44,7 @@ All rules share one window. Content becomes eligible once it is older than `prot
 | Rule | Disposition | Criteria |
 |---|---|---|
 | superseded reads | stub | older `read` of a path read again later, >= 100 tok, any age |
-| stale tool results | stub | `read`, `bash`, `edit`, `write`, `web_*`, `grep`, `glob`, `find`, `ls`, age past the protect window, >= 300 tok |
+| stale tool results | stub | `read`, `bash`, `powershell`, `edit`, `write`, `web_*`, `grep`, `glob`, `find`, `ls`, age past the protect window, >= 300 tok |
 | assistant thinking | strip | age past the protect window, >= 200 tok, or its tool result is pruned in the same batch |
 | tool call args | cleared in place | age past the protect window, >= 50 tok per call |
 | small episodes | dropped whole | result < 300 tok past the protect window, paired call block goes with it |
@@ -54,6 +54,10 @@ Hard invariants:
 - A tool result is never removed without its call block.
 - Replacements are built from projected content, so earlier prune batches cannot be resurrected.
 - Raw originals are stored in a `pi-prune-record` custom entry for `/unprune`.
+
+`powershell` is listed because Windows sessions route shell commands through it, not `bash`. Both names produce the same shell-style stub label.
+
+A stub replaces the whole result with one text block, so image blocks in a pruned result leave the context. `/unprune` restores them, but `prune_recall` renders text only and cannot return the image. Do not prune results whose images you still need.
 
 ## Recall
 
@@ -115,6 +119,7 @@ Auto-prune evaluates at the end of each completed turn. It applies through pi's 
 - Auto requires a plan with at least `minReclaimableTokens`.
 - Auto respects `cooldownMinutes` unless context is within the compaction reserve.
 - Auto writes a normal prune record, so `/unprune` restores the last auto batch.
+- The message reports edits as `queued`, because pi applies boundary drafts after the handler returns. A discarded batch does not consume the cooldown.
 - Idle pruning uses a single timer armed after the agent settles. It is cleared on agent start, session switch, fork, and shutdown. A resumed session checks the gap from the last assistant message.
 
 Auto-prune invalidates the prompt cache for the next request. The token floor and cooldown exist to keep that cost from exceeding the savings. Idle pruning is cheapest because the cache is usually cold already.
@@ -159,14 +164,14 @@ npm install
 npm test
 ```
 
-- `test/engine-edges.mjs`: in-memory token boundaries, anchoring, already-pruned content, referent-pruned thinking, missing originals, recall lookup, and partial apply/unprune failures, 38 checks
+- `test/engine-edges.mjs`: in-memory token boundaries, anchoring, already-pruned content, referent-pruned thinking, missing originals, shell tool coverage, recall lookup, and partial apply/unprune failures, 42 checks
 - `test/prune-fixture-e2e.mjs`: deterministic synthetic session, 38 checks
 - `test/config-e2e.mjs`: config parsing and loading, trigger decisions, stats, plan row accounting, config editing, and protect-window accounting, 55 checks
-- `test/extension-e2e.mjs`: extension wiring, boundary drafts, auto-prune, alert suppression, idle timer, recall tool, command and wizard unhappy paths, 35 checks
+- `test/extension-e2e.mjs`: extension wiring, boundary drafts, auto-prune, alert suppression, idle timer, plan cache, cooldown after a discarded batch, recall tool, command and wizard unhappy paths, 40 checks
 - `test/prune-e2e.mjs`: optional live-session regression, set `PI_SESSION_FILE`
 - `test/smoke.mjs`: optional real-session report, set `PI_SESSION_FILE`
 
-Node 24 strips TypeScript types natively for the tests. The extension itself has zero runtime dependencies.
+Node 24 strips TypeScript types natively for the tests. The extension itself has zero runtime dependencies. The suite runs on Windows, macOS, and Linux: it writes fixtures to `os.tmpdir()` and resolves paths with `fileURLToPath`.
 
 ## License
 

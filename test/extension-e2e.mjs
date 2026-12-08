@@ -1,7 +1,13 @@
 import fs from "node:fs";
+import os from "node:os";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const TMPDIR = os.tmpdir();
+const tmpPath = (name) => join(TMPDIR, name);
 
 let pass = 0, fail = 0;
 const check = (name, cond, extra = "") => {
@@ -9,7 +15,7 @@ const check = (name, cond, extra = "") => {
 	else { fail++; console.log(`FAIL ${name}${extra ? " — " + extra : ""}`); }
 };
 
-const configDir = "/tmp/pi-prune-ext-config";
+const configDir = tmpPath("pi-prune-ext-config");
 fs.rmSync(configDir, { recursive: true, force: true });
 fs.mkdirSync(configDir, { recursive: true });
 fs.writeFileSync(join(configDir, "pi-prune.json"), JSON.stringify({
@@ -21,9 +27,9 @@ process.env.PI_CODING_AGENT_DIR = configDir;
 
 const { default: factory, collectPruneStats } = await import("../extensions/pi-prune.ts");
 
-execFileSync(process.execPath, ["test/make-fixture.mjs", "/tmp"], { cwd: new URL("..", import.meta.url).pathname, stdio: "pipe" });
-const sessionFile = "/tmp/pi-prune-extension-e2e.jsonl";
-fs.copyFileSync("/tmp/pi-prune-fixture.jsonl", sessionFile);
+execFileSync(process.execPath, [join(ROOT, "test", "make-fixture.mjs"), TMPDIR], { cwd: ROOT, stdio: "pipe" });
+const sessionFile = tmpPath("pi-prune-extension-e2e.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), sessionFile);
 const sm = SessionManager.open(sessionFile);
 
 const handlers = {};
@@ -59,6 +65,9 @@ check("aborted turn does nothing", aborted === undefined && notices.length === 0
 const result = await handlers.turn_end({ outcome: "completed" }, ctx);
 check("turn_end returns boundary drafts", result?.entries?.length > 1 && result.entries[0].type === "custom");
 check("turn_end notifies auto prune", notices.some((n) => n.message.includes("auto-prune (")));
+// pi applies drafts after the handler returns, so the count must not claim to be applied.
+const queuedNotice = notices.find((n) => n.message.includes("auto-prune ("));
+check("turn_end reports edits as queued, not applied", /\d+ edits queued/.test(queuedNotice?.message ?? ""), queuedNotice?.message);
 
 for (const draft of result.entries) {
 	if (draft.type === "custom") sm.appendCustomEntry(draft.customType, draft.data);
@@ -141,8 +150,8 @@ check("bad config warns on session start", notices.some((n) => n.type === "warni
 check("session start keeps projection stable", sm.buildSessionProjection().entries.length === before);
 
 // --- command unhappy paths ---
-const commandSession = "/tmp/pi-prune-extension-commands.jsonl";
-fs.copyFileSync("/tmp/pi-prune-fixture.jsonl", commandSession);
+const commandSession = tmpPath("pi-prune-extension-commands.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), commandSession);
 const smCmd = SessionManager.open(commandSession);
 const cmdCtx = {
 	...ctx,
@@ -255,8 +264,8 @@ fs.writeFileSync(configFilePath, JSON.stringify({
 	alertPercent: null,
 	autoPrune: { idleMinutes: 0.0001, minReclaimableTokens: 1, cooldownMinutes: 0 },
 }));
-const idleSession = "/tmp/pi-prune-extension-idle.jsonl";
-fs.copyFileSync("/tmp/pi-prune-fixture.jsonl", idleSession);
+const idleSession = tmpPath("pi-prune-extension-idle.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), idleSession);
 const smIdle = SessionManager.open(idleSession);
 const idleCtx = { ...cmdCtx, sessionManager: smIdle, isIdle: () => true };
 notices.length = 0;
@@ -265,6 +274,59 @@ handlers.agent_settled({}, idleCtx);
 await new Promise((resolve) => setTimeout(resolve, 150));
 check("idle timer arms and prunes after the agent settles", notices.some((n) => n.message.includes("auto-prune (idle)")) && collectPruneStats(smIdle.getBranch()).auto === 1);
 handlers.agent_start({}, idleCtx);
+
+// --- a discarded boundary batch must not burn the cooldown ---
+fs.writeFileSync(configFilePath, JSON.stringify({
+	protectTurns: 2,
+	alertPercent: null,
+	autoPrune: { reclaimablePercent: 1, minReclaimableTokens: 1, cooldownMinutes: 60 },
+}));
+const cooldownSession = tmpPath("pi-prune-extension-cooldown.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), cooldownSession);
+const smCooldown = SessionManager.open(cooldownSession);
+const cooldownCtx = { ...cmdCtx, sessionManager: smCooldown, getContextUsage: () => ({ tokens: 1000, contextWindow: 200000, percent: 0 }) };
+handlers.session_start({}, cooldownCtx);
+notices.length = 0;
+const firstAttempt = await handlers.turn_end({ outcome: "completed" }, cooldownCtx);
+// Deliberately drop the drafts: this is what pi does when it rejects a batch.
+const secondAttempt = await handlers.turn_end({ outcome: "completed" }, cooldownCtx);
+check(
+	"discarded batch does not burn the cooldown",
+	firstAttempt?.entries?.length > 1 && secondAttempt?.entries?.length > 1,
+	`first=${firstAttempt?.entries?.length ?? 0} second=${secondAttempt?.entries?.length ?? 0}`,
+);
+
+// --- plan cache ---
+const cacheSession = tmpPath("pi-prune-extension-cache.jsonl");
+fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), cacheSession);
+const smCache = SessionManager.open(cacheSession);
+let projections = 0;
+const countingSm = {
+	getBranch: () => smCache.getBranch(),
+	getEntry: (id) => smCache.getEntry(id),
+	buildSessionProjection: () => { projections++; return smCache.buildSessionProjection(); },
+	appendContextEdit: (targetId, replacement) => smCache.appendContextEdit(targetId, replacement),
+	appendCustomEntry: (customType, data) => smCache.appendCustomEntry(customType, data),
+};
+const cacheCtx = { ...cmdCtx, sessionManager: countingSm, ui: { ...cmdCtx.ui, custom: async () => {} } };
+handlers.session_start({}, cacheCtx);
+// /ctx builds one projection itself, then collectPlan builds one on a cache miss.
+// A cache hit therefore costs exactly one projection instead of two.
+projections = 0;
+await commands["ctx"].handler("", cacheCtx);
+const coldCost = projections;
+projections = 0;
+await commands["ctx"].handler("", cacheCtx);
+const warmCost = projections;
+check("unchanged session reuses the cached plan", coldCost === 2 && warmCost === 1, `cold=${coldCost} warm=${warmCost}`);
+await commands["prune-config"].handler("protectTurns=3", cacheCtx);
+projections = 0;
+await commands["ctx"].handler("", cacheCtx);
+check("config change invalidates the cached plan", projections === 2, `projections=${projections}`);
+await commands["prune"].handler("", cacheCtx);
+projections = 0;
+await commands["ctx"].handler("", cacheCtx);
+check("prune invalidates the cached plan", projections === 2, `projections=${projections}`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

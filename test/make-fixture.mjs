@@ -12,9 +12,10 @@
  * so the fixture is deterministic under the chars/4 estimator (all ASCII).
  */
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-const outDir = process.argv[2] ?? "/tmp";
+const outDir = process.argv[2] ?? os.tmpdir();
 const file = path.join(outDir, "pi-prune-fixture.jsonl");
 
 let idCounter = 0;

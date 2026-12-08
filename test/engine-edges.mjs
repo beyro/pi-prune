@@ -113,6 +113,25 @@ const staleProj = (chars) => projection([
 check("stale boundary includes exactly 300 tok", buildAnalysis(staleProj(1200), { protectTurns: 0 }).reclaimable.stale.length === 1);
 check("stale boundary excludes 299 tok", buildAnalysis(staleProj(1196), { protectTurns: 0 }).reclaimable.stale.length === 0);
 
+// Windows routes shell commands through `powershell`, not `bash`.
+const shellProj = (toolName) => projection([
+	user("a"),
+	assistant([call("c1", toolName, { command: "Get-ChildItem -Recurse" })]),
+	result("c1", toolName, "x".repeat(1200)),
+	user("b"),
+]);
+for (const toolName of ["bash", "powershell"]) {
+	const shellAnalysis = buildAnalysis(shellProj(toolName), { protectTurns: 0 });
+	check(`${toolName} results are collected as stale`, shellAnalysis.reclaimable.stale.length === 1);
+	const shellPlan = buildPrunePlan(
+		shellAnalysis,
+		(id) => contentOf(shellProj(toolName), id),
+		(id) => contentOf(shellProj(toolName), id),
+	);
+	const shellStub = shellPlan.edits.find((e) => e.kind === "tool-stub");
+	check(`${toolName} stub is labelled with its tool name`, String(shellStub?.replacement?.content ?? "").includes(`[${toolName} '`), String(shellStub?.replacement?.content ?? "").slice(0, 40));
+}
+
 const supersededProj = (chars) => projection([
 	user("a"),
 	assistant([call("r1", "read", { path: "/tmp/a" })]),
