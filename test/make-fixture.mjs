@@ -96,7 +96,7 @@ push({ type: "message", message: { role: "assistant", content: [{ type: "toolCal
 push({ type: "message", message: { role: "toolResult", toolCallId: "c_ep_edit", toolName: "edit", content: [{ type: "text", text: "Successfully replaced 1 block(s) in /tmp/ep1.ts" }] } });
 // thinking blocks, old enough to strip (post-checkpoint)
 push({ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "post" + big(800) }] } });
-// Big-args call with a BIG result: gets a tool-stub (not an episode drop), so
+// Big-args call with a BIG result: gets a tool-stub (not an episode stub), so
 // its call block survives and the args-clear rule applies to it.
 push({ type: "message", message: { role: "assistant", content: [{ type: "toolCall", id: "c_stub_bash", name: "bash", arguments: { command: big(600) } }] } });
 push({ type: "message", message: { role: "toolResult", toolCallId: "c_stub_bash", toolName: "bash", content: [{ type: "text", text: big(2000) }] } }); // ~500 tok, stubbed

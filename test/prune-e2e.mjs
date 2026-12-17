@@ -76,11 +76,11 @@ let stubsOk = true, stripsOk = true;
 for (const e of plan.edits) {
 	const pe = byId.get(e.targetId);
 	const msg = pe?.messages?.[0];
-	if (!msg) { if (e.kind === "tool-stub") stubsOk = false; continue; } // whole-entry drops legitimately have no projected message
+	if (!msg) { stubsOk = false; continue; } // every edit must keep its message
 	if (e.kind === "tool-stub") {
 		const text = typeof msg.content === "string" ? msg.content : (msg.content?.[0]?.text ?? "");
 		if (!String(text).includes("elided by /prune")) stubsOk = false;
-	} else if (e.kind === "thinking-strip" || e.kind === "thinking+args" || e.kind === "thinking+drop") {
+	} else if (e.kind === "thinking-strip" || e.kind === "thinking+args") {
 		if ((msg.content ?? []).some((b) => b.type === "thinking")) stripsOk = false;
 	} else if (e.kind === "args-clear") {
 		// args cleared to the marker; thinking may legitimately remain (within the protect window)

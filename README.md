@@ -47,11 +47,12 @@ All rules share one window. Content becomes eligible once it is older than `prot
 | stale tool results | stub | `read`, `bash`, `powershell`, `edit`, `write`, `web_*`, `grep`, `glob`, `find`, `ls`, age past the protect window, >= 300 tok |
 | assistant thinking | strip | age past the protect window, >= 200 tok, or its tool result is pruned in the same batch |
 | tool call args | cleared in place | age past the protect window, >= 50 tok per call |
-| small episodes | dropped whole | result < 300 tok past the protect window, paired call block goes with it |
+| small episodes | stub | result < 300 tok past the protect window; the call stays, and its args are cleared like any other call |
 
 Hard invariants:
 
-- A tool result is never removed without its call block.
+- No edit removes a message or leaves one empty. Stubs replace content in place.
+- Message order in the projected transcript never changes. Anthropic rejects a mid-conversation system message that does not follow a user message or a tool result.
 - Replacements are built from projected content, so earlier prune batches cannot be resurrected.
 - Raw originals are stored in a `pi-prune-record` custom entry for `/unprune`.
 

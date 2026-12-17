@@ -37,7 +37,7 @@
 		"LICENSE"
 	],
 	"scripts": {
-		"test": "node test/engine-edges.mjs && node test/prune-fixture-e2e.mjs && node test/config-e2e.mjs && node test/extension-e2e.mjs",
+		"test": "node test/engine-edges.mjs && node test/prune-fixture-e2e.mjs && node test/config-e2e.mjs && node test/system-adjacency-e2e.mjs && node test/extension-e2e.mjs",
 		"prepublishOnly": "npm test"
 	}
 }

@@ -159,11 +159,20 @@ const resultInfo = info({
 const orphanAssistant = [{ type: "text", text: "no call here" }];
 const orphanResult = [{ type: "text", text: "ok" }];
 const orphanPlan = buildPrunePlan(
-	analysisOf({ episodes: [{ result: resultInfo, assistant: assistantInfo, callTokens: 20 }] }),
+	analysisOf({ episodes: [{ result: resultInfo, assistant: assistantInfo }] }),
 	(id) => (id === "a1" ? orphanAssistant : orphanResult),
 	(id) => (id === "a1" ? orphanAssistant : orphanResult),
 );
-check("episode without a paired call drops nothing", orphanPlan.edits.length === 0);
+check(
+	"episode result is stubbed in place, never dropped",
+	orphanPlan.edits.length === 1
+		&& orphanPlan.edits[0].kind === "episode-stub"
+		&& orphanPlan.edits[0].targetId === "r1"
+		&& typeof orphanPlan.edits[0].replacement.content === "string"
+		&& orphanPlan.edits[0].replacement.content.includes("elided by /prune"),
+	JSON.stringify(orphanPlan.edits.map((e) => e.kind)),
+);
+check("episode stub leaves the assistant call untouched", !orphanPlan.edits.some((e) => e.targetId === "a1"));
 
 const argsPlan = (argsContent) => buildPrunePlan(
 	analysisOf({ args: [{ entryId: "a1", callIds: ["c1"], tokens: 50 }] }),

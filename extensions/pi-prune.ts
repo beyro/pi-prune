@@ -364,7 +364,7 @@ interface Reclaimable {
 	stale: MsgInfo[];
 	thinking: MsgInfo[];
 	args: { entryId: string; callIds: string[]; tokens: number }[];
-	episodes: { result: MsgInfo; assistant: MsgInfo; callTokens: number }[];
+	episodes: { result: MsgInfo; assistant: MsgInfo }[];
 	total: number;
 }
 
@@ -514,11 +514,7 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 		if (info.age < staleMinAge || stubbedIds.has(info.entryId)) continue;
 		if (info.alreadyStubbed || info.tokens >= STALE_MIN_TOKENS) continue;
 		if (!info.assistant || info.assistant.age < staleMinAge) continue;
-		reclaimable.episodes.push({
-			result: info,
-			assistant: info.assistant,
-			callTokens: info.call ? callBlockTokens(info.call) : 0,
-		});
+		reclaimable.episodes.push({ result: info, assistant: info.assistant });
 	}
 
 	const newestAssistantIndex = infos.findLastIndex((info) => info.role === "assistant");
@@ -546,13 +542,11 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 	}
 
 	const argsByEntry = new Map<string, { entryId: string; callIds: string[]; tokens: number }>();
-	const episodeCallIds = new Set(reclaimable.episodes.map((e) => e.result.toolCallId).filter(Boolean) as string[]);
 	for (const info of infos) {
 		if (info.role !== "assistant" || info.age < staleMinAge) continue;
 		let tokens = 0;
 		const callIds: string[] = [];
 		for (const call of blocks(info.message).filter(isToolCall)) {
-			if (episodeCallIds.has(call.id)) continue;
 			const size = callBlockTokens(call);
 			if (size < ARGS_MIN_TOKENS) continue;
 			callIds.push(call.id);
@@ -574,7 +568,7 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 		reclaimable.stale.reduce((s, i) => s + i.tokens, 0) +
 		reclaimable.thinking.reduce((s, i) => s + i.split.thinking / 4, 0) +
 		reclaimable.args.reduce((s, a) => s + a.tokens, 0) +
-		reclaimable.episodes.reduce((s, e) => s + e.callTokens + e.result.tokens, 0);
+		reclaimable.episodes.reduce((s, e) => s + e.result.tokens, 0);
 
 	const compactions: Analysis["compactions"] = [];
 	for (const pe of projection.entries) {
@@ -632,20 +626,18 @@ export function planCategoryRows(plan: PrunePlan): PruneCategoryRow[] {
 	const stubs = edits.filter((e) => e.kind === "tool-stub");
 	const superseded = stubs.filter((e) => e.superseded === true);
 	const stale = stubs.filter((e) => e.superseded !== true);
-	const thinking = edits.filter((e) => e.kind === "thinking-strip" || e.kind === "thinking+args" || e.kind === "thinking+drop");
-	const args = edits.filter((e) => e.kind === "args-clear" || e.kind === "thinking+args" || (e.kind === "thinking+drop" && e.argsTokens !== undefined));
+	const thinking = edits.filter((e) => e.kind === "thinking-strip" || e.kind === "thinking+args");
+	const args = edits.filter((e) => e.kind === "args-clear" || e.kind === "thinking+args");
 	const thinkingTokens = thinking.reduce((s, e) => s + (e.kind === "thinking-strip" ? e.tokens : e.thinkingTokens ?? 0), 0);
 	const argsTokens = args.reduce((s, e) => s + (e.argsTokens ?? e.tokens), 0);
-	const episodeResults = edits.filter((e) => e.kind === "result-drop");
-	const episodeCalls = edits.filter((e) => e.episodeTokens !== undefined);
+	const episodeResults = edits.filter((e) => e.kind === "episode-stub");
 	const rows: PruneCategoryRow[] = [];
 	if (superseded.length > 0) rows.push({ label: "superseded reads", count: superseded.length, tokens: sum(superseded), note: "re-read later; any age" });
 	if (stale.length > 0) rows.push({ label: "stale read/bash", count: stale.length, tokens: sum(stale), note: `age ≥ ${plan.staleMinAge}t, ≥ ${STALE_MIN_TOKENS} tok each` });
 	if (thinking.length > 0) rows.push({ label: "assistant thinking", count: thinking.length, tokens: thinkingTokens, note: `age ≥ ${plan.staleMinAge}t or referent pruned` });
 	if (args.length > 0) rows.push({ label: "tool call args", count: args.length, tokens: argsTokens, note: `age ≥ ${plan.staleMinAge}t, ≥ ${ARGS_MIN_TOKENS} tok per call` });
-	const episodeTokens = sum(episodeResults) + episodeCalls.reduce((s, e) => s + (e.episodeTokens ?? 0), 0);
-	if (episodeResults.length > 0 || episodeCalls.length > 0) {
-		rows.push({ label: "small episodes", count: episodeResults.length, tokens: episodeTokens, note: `age ≥ ${plan.staleMinAge}t, < ${STALE_MIN_TOKENS} tok, dropped whole` });
+	if (episodeResults.length > 0) {
+		rows.push({ label: "small episodes", count: episodeResults.length, tokens: sum(episodeResults), note: `age ≥ ${plan.staleMinAge}t, < ${STALE_MIN_TOKENS} tok, stubbed in place` });
 	}
 	return rows;
 }
@@ -811,13 +803,16 @@ export function formatReport(a: Analysis, opts: { full?: boolean; window?: numbe
 
 export interface PruneEdit {
 	targetId: string;
-	kind: "tool-stub" | "thinking-strip" | "args-clear" | "thinking+args" | "assistant-call-drop" | "result-drop" | "thinking+drop";
+	kind: "tool-stub" | "thinking-strip" | "args-clear" | "thinking+args" | "episode-stub";
 	tokens: number;
 	thinkingTokens?: number;
 	argsTokens?: number;
-	episodeTokens?: number;
 	original: unknown;
-	replacement: { content: string | unknown[] } | null; // null removes the entry from context
+	// Never null and never an empty array: a removed or emptied message changes
+	// transcript ordering. pi records mid-conversation system messages that patch
+	// the prompt and tool list, and Anthropic rejects a system message that does
+	// not follow a user message or a tool result.
+	replacement: { content: string | unknown[] };
 	superseded?: boolean;
 }
 
@@ -855,6 +850,14 @@ function stubText(info: MsgInfo): string {
 		return `[${info.toolName} '${short}' ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok). Use prune_recall with this id for the original output.]`;
 	}
 	return `[${info.toolName ?? "tool"} ${short} ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok). Use prune_recall with this id for the original output.]`;
+}
+
+// A thinking-only assistant message keeps one tiny text block so the message
+// still reaches the model. pi's Anthropic adapter drops empty assistant
+// messages, which can strand a following system message after an assistant.
+function thinkingStubText(info: MsgInfo): string {
+	const tokens = Math.round(info.split.thinking / 4);
+	return `[reasoning ${STUB_MARKER} · id ${info.entryId} (turn ${info.turn}, ~${tokens} tok).]`;
 }
 
 export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGetter, getProjectedContent: ProjectedContentGetter): PrunePlan {
@@ -903,7 +906,7 @@ export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGett
 				tokens: thinkingTokens,
 				thinkingTokens,
 				original: getRawContent(info.entryId),
-				replacement: { content: stripped },
+				replacement: { content: stripped.length > 0 ? stripped : [{ type: "text", text: thinkingStubText(info) }] },
 			});
 		}
 		return coherenceCount;
@@ -913,7 +916,6 @@ export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGett
 		let argsOverhead = 0;
 		for (const args of reclaimable.args) {
 			const existing = byTarget.get(args.entryId);
-			if (existing?.replacement === null) continue;
 			const source = existing ? existing.replacement.content as unknown[] : baseContent(args.entryId);
 			if (source.length === 0) continue;
 			const { content, cleared } = clearedArgsContent(source, new Set(args.callIds), args.entryId);
@@ -941,52 +943,20 @@ export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGett
 		return argsOverhead;
 	};
 
-	// A result must never be dropped without its call block.
-	const addEpisodes = (): void => {
+	// Old one-line results are stubbed in place, never removed. Removing a result
+	// and its call shortens the transcript, which can leave a mid-conversation
+	// system message after an assistant message. Anthropic rejects that order.
+	const addEpisodeStubs = (): void => {
 		for (const episode of reclaimable.episodes) {
+			if (byTarget.has(episode.result.entryId)) continue;
 			const resultOriginal = getRawContent(episode.result.entryId);
-			const callId = episode.result.toolCallId;
-			if (resultOriginal === undefined || !callId) continue;
-
-			const existing = byTarget.get(episode.assistant.entryId);
-			if (!existing || existing.replacement !== null) {
-				const source = existing ? existing.replacement.content as unknown[] : baseContent(episode.assistant.entryId);
-				const paired = source.find((block) => isToolCall(block) && block.id === callId) as ToolCallBlock | undefined;
-				if (!paired) continue;
-				const callTokens = callBlockTokens(paired);
-				const merged = source.filter((block) => !(isToolCall(block) && block.id === callId));
-
-				if (existing) {
-					if (merged.length === 0) {
-						existing.replacement = null;
-						existing.kind = "assistant-call-drop";
-						existing.tokens = episode.assistant.tokens;
-						existing.episodeTokens = episode.assistant.tokens;
-					} else {
-						existing.replacement = { content: merged };
-						if (existing.kind === "thinking-strip") existing.kind = "thinking+drop";
-						existing.tokens += callTokens;
-						existing.episodeTokens = (existing.episodeTokens ?? 0) + callTokens;
-					}
-				} else {
-					const tokens = merged.length === 0 ? episode.assistant.tokens : callTokens;
-					byTarget.set(episode.assistant.entryId, {
-						targetId: episode.assistant.entryId,
-						kind: "assistant-call-drop",
-						tokens,
-						episodeTokens: tokens,
-						original: getRawContent(episode.assistant.entryId),
-						replacement: merged.length === 0 ? null : { content: merged },
-					});
-				}
-			}
-
+			if (resultOriginal === undefined) continue;
 			byTarget.set(episode.result.entryId, {
 				targetId: episode.result.entryId,
-				kind: "result-drop",
+				kind: "episode-stub",
 				tokens: episode.result.tokens,
 				original: resultOriginal,
-				replacement: null,
+				replacement: { content: stubText(episode.result) },
 			});
 		}
 	};
@@ -995,11 +965,11 @@ export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGett
 	addToolStub(reclaimable.stale, false);
 	const coherenceCount = addThinking();
 	const argsOverhead = addArgs();
-	addEpisodes();
+	addEpisodeStubs();
 
 	const edits = [...byTarget.values()];
 	const grossTokens = edits.reduce((s, e) => s + e.tokens, 0);
-	const stubOverhead = edits.filter((e) => e.kind === "tool-stub").length * STUB_OVERHEAD_TOKENS;
+	const stubOverhead = edits.filter((e) => e.kind === "tool-stub" || e.kind === "episode-stub").length * STUB_OVERHEAD_TOKENS;
 	const netTokens = grossTokens - stubOverhead - argsOverhead;
 	const coherenceNote = coherenceCount > 0 ? `${coherenceCount} via referent-pruned` : "";
 	const plan: PrunePlan = {

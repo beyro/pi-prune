@@ -169,7 +169,7 @@ for (const e of plan.edits) {
 		if (b.type === "toolCall" && b.arguments?.pi_prune_elided !== undefined) clearedCalls++;
 	}
 }
-const stubs = plan.edits.filter((e) => e.kind === "tool-stub").length;
+const stubs = plan.edits.filter((e) => e.kind === "tool-stub" || e.kind === "episode-stub").length;
 const expectedNet = plan.grossTokens - stubs * 40 - clearedCalls * 20;
 check("net accounts per cleared call", Math.abs(plan.netTokens - expectedNet) <= 1, `net=${plan.netTokens} expected=${expectedNet} calls=${clearedCalls} stubs=${stubs}`);
 check("plan carries staleMinAge", plan.staleMinAge === 1);
@@ -208,7 +208,7 @@ check("plan carries staleMinAge", plan.staleMinAge === 1);
 			stale: [],
 			thinking: [info],
 			args: [{ entryId: "a2", callIds: ["args"], tokens: 100 }],
-			episodes: [{ result, assistant: info, callTokens: 20 }],
+			episodes: [{ result, assistant: info }],
 			total: 0,
 		},
 	}, (id) => id === "a2" ? content : resultContent, (id) => id === "a2" ? content : resultContent);
@@ -217,8 +217,7 @@ check("plan carries staleMinAge", plan.staleMinAge === 1);
 	const argsRow = rows.find((row) => row.label === "tool call args");
 	const episodeRow = rows.find((row) => row.label === "small episodes");
 	check("merged thinking+args+episode rows sum to gross", rows.reduce((s, row) => s + row.tokens, 0) === merged.grossTokens, `rows=${rows.map((row) => `${row.label}=${row.tokens}`).join(",")} gross=${merged.grossTokens}`);
-	const episodeCallTokens = Math.ceil(("bash".length + JSON.stringify({ command: "small" }).length) / 4);
-	check("merged thinking+args+episode parts split", thinkRow?.tokens === 200 && argsRow?.tokens === 100 && episodeRow?.tokens === 10 + episodeCallTokens, `think=${thinkRow?.tokens} args=${argsRow?.tokens} ep=${episodeRow?.tokens}`);
+	check("merged thinking+args+episode parts split", thinkRow?.tokens === 200 && argsRow?.tokens === 100 && episodeRow?.tokens === 10, `think=${thinkRow?.tokens} args=${argsRow?.tokens} ep=${episodeRow?.tokens}`);
 }
 
 const drafts = planToDrafts(plan, "context");

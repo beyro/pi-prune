@@ -5,7 +5,7 @@
  *   fixture -> analysis asserts (every collector fires exactly once per rule)
  *           -> plan asserts (kind per rule, exact edit targets)
  *           -> apply -> projection asserts (stubs, strips, cleared args,
- *              episode omission, no dangling results)
+ *              episode stubs, no dangling results)
  *           -> post-prune compaction checkpoint must not resurrect pruned
  *              content (regression: firstKeptEntryId inside the kept tail)
  *           -> idempotent second prune (no-op)
@@ -50,7 +50,7 @@ const r = analysis.reclaimable;
 check("superseded: exactly 1 (older read of same path)", r.superseded.length === 1, `${r.superseded.length}`);
 check("stale: exactly 3 (2 old bash + 1 old read)", r.stale.length === 3, `${r.stale.length}: ${r.stale.map((i) => i.toolName).join(",")}`);
 check("thinking: exactly 1 (old post-checkpoint block)", r.thinking.length === 1, `${r.thinking.length}`);
-check("args: exactly 1 entry (stub-paired big bash args)", r.args.length === 1, JSON.stringify(r.args.map((a) => a.tokens)));
+check("args: exactly 3 entries (2 episode calls + stub-paired big bash args)", r.args.length === 3, JSON.stringify(r.args.map((a) => a.tokens)));
 check("episodes: exactly 2 (write+edit one-liners)", r.episodes.length === 2, `${r.episodes.length}`);
 
 // ages: fresh episode untouched, debris past the window
@@ -61,10 +61,11 @@ const plan = buildPrunePlan(analysis, rawContent, (id) => proj0.entries.find((p)
 const kinds = plan.edits.reduce((m, e) => { m[e.kind] = (m[e.kind] ?? 0) + 1; return m; }, {});
 check("plan has tool-stub edits", (kinds["tool-stub"] ?? 0) === 4, JSON.stringify(kinds));
 check("plan has thinking-strip edit", (kinds["thinking-strip"] ?? 0) === 1);
-check("plan has args-clear edit", (kinds["args-clear"] ?? 0) === 1);
-check("plan has assistant-call-drop edits", (kinds["assistant-call-drop"] ?? 0) === 2);
-check("plan has result-drop edits", (kinds["result-drop"] ?? 0) === 2);
-check("plan has no unexpected kinds", Object.keys(kinds).every((k) => ["tool-stub", "thinking-strip", "args-clear", "assistant-call-drop", "result-drop"].includes(k)));
+check("plan has args-clear edits", (kinds["args-clear"] ?? 0) === 3, `${kinds["args-clear"]}`);
+check("plan has episode-stub edits", (kinds["episode-stub"] ?? 0) === 2, `${kinds["episode-stub"]}`);
+check("plan has no unexpected kinds", Object.keys(kinds).every((k) => ["tool-stub", "thinking-strip", "args-clear", "episode-stub"].includes(k)));
+check("no edit removes a message", plan.edits.every((e) => e.replacement !== null && e.replacement.content !== undefined));
+check("no edit empties a message", plan.edits.every((e) => typeof e.replacement.content === "string" || e.replacement.content.length > 0));
 const rowTokens = planCategoryRows(plan).reduce((s, row) => s + row.tokens, 0);
 check("preview category rows sum to gross", Math.abs(rowTokens - plan.grossTokens) <= 1, `rows=${rowTokens} gross=${plan.grossTokens}`);
 // Both reads of /tmp/r.ts are stubbed. The superseded rule owns the older one;
@@ -112,17 +113,24 @@ for (const e of plan.edits) {
 		if ((msg?.content ?? []).some((b) => b.type === "thinking")) stripsOk = false;
 	} else if (e.kind === "args-clear") {
 		if (!(msg?.content ?? []).some((b) => b.type === "toolCall" && b.arguments?.pi_prune_elided)) argsOk = false;
-	} else if (e.kind === "result-drop") {
-		if (pe === undefined || pe.messages.length !== 0) dropsOk = false;
-	} else if (e.kind === "assistant-call-drop") {
-		// entry omitted whole OR call block removed; fixture episodes drop whole entry
-		if (pe && pe.messages.length > 0 && (pe.messages[0].content ?? []).some((b) => b.type === "toolCall")) dropsOk = false;
+	} else if (e.kind === "episode-stub") {
+		const text = typeof msg?.content === "string" ? msg.content : (msg?.content?.[0]?.text ?? "");
+		if (!String(text).includes("elided by /prune")) dropsOk = false;
 	}
 }
 check("stubs present in projection", stubsOk);
 check("thinking stripped in projection", stripsOk);
 check("args cleared in projection", argsOk);
-check("episode drops omitted in projection", dropsOk);
+check("episode results stubbed in place", dropsOk);
+
+// every edited entry still projects a non-empty message (ordering safety)
+let emptied = "";
+for (const p of proj1.entries) {
+	for (const m of p.messages) {
+		if (m.role === "assistant" && (Array.isArray(m.content) ? m.content.length === 0 : !String(m.content ?? "").trim())) emptied ||= p.sourceEntry.id;
+	}
+}
+check("no projected assistant message is empty after prune", emptied === "", emptied || "clean");
 
 // no dangling results
 {
