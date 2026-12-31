@@ -41,6 +41,8 @@ pi -e /path/to/pi-prune
 
 All rules share one window. Content becomes eligible once it is older than `protectTurns` user turns. The default is 2, so eligibility starts at age 3.
 
+A turn is one user prompt, so on its own that window protects everything the agent does while working on the current prompt. Set `protectRounds` to also prune during long prompts. A round is one assistant response plus its tool results, and a parallel tool batch is one round. Content is then eligible when it is past either window: older than `protectTurns` turns, or not in the newest `protectRounds` rounds. Thinking from the current prompt is not removed by the round window, because providers expect it to be replayed during a tool loop.
+
 | Rule | Disposition | Criteria |
 |---|---|---|
 | superseded reads | stub | older `read` of a path read again later, >= 100 tok, any age |
@@ -81,7 +83,7 @@ Use `/prune-config` for interactive editing. Changes are written atomically and 
 /prune-config reset
 ```
 
-`null` or `off` unsets a nested auto-prune key. `alertPercent=null` or `alertPercent=off` disables the alert. `reset` writes explicit defaults to the file.
+`null` or `off` unsets a nested auto-prune key. `alertPercent=null` or `alertPercent=off` disables the alert, and `protectRounds` works the same way. `reset` writes explicit defaults to the file.
 
 ```json
 {
@@ -100,6 +102,7 @@ Use `/prune-config` for interactive editing. Changes are written atomically and 
 | Key | Default | Meaning |
 |---|---|---|
 | `protectTurns` | `2` | Current and previous N user turns are protected. Integer from 0 to 100. |
+| `protectRounds` | unset | Protect at most the newest N rounds, even within the current prompt. Integer from 1 to 1000, `null` disables. |
 | `autoPrune` | `false` | Omit it or set `false` to disable all automatic pruning. |
 | `autoPrune.contextPercent` | unset | Prune when estimated context is at least this percent of the context window. |
 | `autoPrune.reclaimablePercent` | unset | Prune when reclaimable tokens are at least this percent of current context. |
@@ -114,7 +117,7 @@ Config is read at startup and on session start. Run `/reload` after editing it. 
 
 ## Auto-prune
 
-Auto-prune evaluates at the end of each completed turn. It applies through pi's boundary `context_edit` drafts, so it never adds a model request and pi's compaction check sees the pruned context.
+Auto-prune evaluates after each assistant response and its tool calls, so it runs between rounds of a single prompt. Without `protectRounds`, only superseded reads and their linked thinking are eligible in the current prompt. It applies through pi's boundary `context_edit` drafts, so it never adds a model request and pi's compaction check sees the pruned context.
 
 - Auto never prompts.
 - Auto requires a plan with at least `minReclaimableTokens`.
@@ -124,6 +127,16 @@ Auto-prune evaluates at the end of each completed turn. It applies through pi's 
 - Idle pruning uses a single timer armed after the agent settles. It is cleared on agent start, session switch, fork, and shutdown. A resumed session checks the gap from the last assistant message.
 
 Auto-prune invalidates the prompt cache for the next request. The token floor and cooldown exist to keep that cost from exceeding the savings. Idle pruning is cheapest because the cache is usually cold already.
+
+To start pruning at 15% context during long prompts:
+
+```json
+{
+  "protectTurns": 1,
+  "protectRounds": 5,
+  "autoPrune": { "contextPercent": 15, "minReclaimableTokens": 15000, "cooldownMinutes": 2 }
+}
+```
 
 ## Alert
 
@@ -165,10 +178,10 @@ npm install
 npm test
 ```
 
-- `test/engine-edges.mjs`: in-memory token boundaries, anchoring, already-pruned content, referent-pruned thinking, missing originals, shell tool coverage, recall lookup, and partial apply/unprune failures, 42 checks
+- `test/engine-edges.mjs`: in-memory token boundaries, anchoring, already-pruned content, referent-pruned thinking, missing originals, shell tool coverage, the round window, recall lookup, and partial apply/unprune failures, 53 checks
 - `test/prune-fixture-e2e.mjs`: deterministic synthetic session, 38 checks
-- `test/config-e2e.mjs`: config parsing and loading, trigger decisions, stats, plan row accounting, config editing, and protect-window accounting, 55 checks
-- `test/extension-e2e.mjs`: extension wiring, boundary drafts, auto-prune, alert suppression, idle timer, plan cache, cooldown after a discarded batch, recall tool, command and wizard unhappy paths, 40 checks
+- `test/config-e2e.mjs`: config parsing and loading, trigger decisions, stats, plan row accounting, config editing, and protect-window accounting, 61 checks
+- `test/extension-e2e.mjs`: extension wiring, boundary drafts, auto-prune, mid-prompt pruning, alert suppression, idle timer, plan cache, cooldown after a discarded batch, recall tool, command and wizard unhappy paths, 45 checks
 - `test/prune-e2e.mjs`: optional live-session regression, set `PI_SESSION_FILE`
 - `test/smoke.mjs`: optional real-session report, set `PI_SESSION_FILE`
 

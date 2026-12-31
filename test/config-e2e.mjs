@@ -48,6 +48,14 @@ check("bad values fall back", bad.config.protectTurns === 2 && bad.config.alertP
 const off = parseConfig({ autoPrune: false, alertPercent: null });
 check("alert null disables", off.config.autoPrune === false && off.config.alertPercent === undefined);
 
+check("protectRounds defaults to off", defaults.config.protectRounds === undefined);
+check("protectRounds parses", parseConfig({ protectRounds: 5 }).config.protectRounds === 5);
+check("protectRounds null disables quietly", (() => { const p = parseConfig({ protectRounds: null }); return p.config.protectRounds === undefined && p.warnings.length === 0; })());
+for (const value of [0, 1.5, "x"]) {
+	const p = parseConfig({ protectRounds: value });
+	check(`protectRounds rejects ${value}`, p.config.protectRounds === undefined && p.warnings.length === 1 && p.warnings[0].startsWith("protectRounds"));
+}
+
 const nonObject = parseConfig([]);
 check("non-object config warns and uses defaults", nonObject.warnings.length === 1 && nonObject.config.protectTurns === 2 && nonObject.config.autoPrune === false);
 const badAuto = parseConfig({ autoPrune: true });

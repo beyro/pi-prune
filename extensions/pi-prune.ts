@@ -34,6 +34,7 @@ export interface AutoPruneConfig {
 
 export interface PruneConfig {
 	protectTurns: number;
+	protectRounds?: number;
 	autoPrune: AutoPruneConfig | false;
 	alertPercent?: number;
 }
@@ -72,6 +73,8 @@ function parseNumber(value: unknown, field: NumberField): number | undefined {
 
 const ROOT_FIELDS: Record<string, NumberField> = {
 	protectTurns: { integer: true, min: 0, max: 100, hint: "an integer from 0 to 100", fallback: DEFAULT_PROTECT_TURNS },
+	// At least 1, so the round the model is about to read is never pruned.
+	protectRounds: { integer: true, min: 1, max: 1000, hint: "an integer from 1 to 1000 or null", nullable: true },
 	alertPercent: { min: 1, max: 100, hint: "a number from 1 to 100 or null", fallback: DEFAULT_ALERT_PERCENT, nullable: true },
 };
 
@@ -121,6 +124,7 @@ export function parseConfig(raw: unknown): { config: PruneConfig; warnings: stri
 	const root = parseFields(raw, ROOT_FIELDS, warnings);
 	const config: PruneConfig = {
 		protectTurns: root.protectTurns ?? DEFAULT_PROTECT_TURNS,
+		protectRounds: root.protectRounds,
 		alertPercent: root.alertPercent,
 		autoPrune: false,
 	};
@@ -348,6 +352,8 @@ interface MsgInfo {
 	message: AnyMessage;
 	turn: number;
 	age: number;
+	/** Assistant responses since this message; a round is one response plus its tool results. */
+	roundAge: number;
 	tokens: number;
 	split: TokenSplit;
 	digest: string;
@@ -378,6 +384,7 @@ interface Analysis {
 	infos: MsgInfo[];
 	currentTurn: number;
 	protectTurns: number;
+	protectRounds?: number;
 	staleMinAge: number;
 	anchor: Anchor | null;
 	estTotal: number;
@@ -423,25 +430,36 @@ function hasValidUsage(m: AnyMessage): boolean {
 	return sum > 0;
 }
 
-export function buildAnalysis(projection: Projection, opts: { protectTurns?: number } = {}): Analysis {
+/** Past the turn window or, when protectRounds is set, past the round window. */
+function isOld(info: MsgInfo, policy: { staleMinAge: number; protectRounds?: number }): boolean {
+	return info.age >= policy.staleMinAge
+		|| (policy.protectRounds !== undefined && info.roundAge >= policy.protectRounds);
+}
+
+export function buildAnalysis(projection: Projection, opts: { protectTurns?: number; protectRounds?: number } = {}): Analysis {
 	const protectTurns = opts.protectTurns ?? DEFAULT_PROTECT_TURNS;
+	const protectRounds = opts.protectRounds;
 	const staleMinAge = protectTurns + 1;
+	const policy = { staleMinAge, protectRounds };
 	const infos: MsgInfo[] = [];
 	const callIndex = new Map<string, { block: ToolCallBlock; assistant: MsgInfo }>();
 	const resultByCall = new Map<string, MsgInfo>();
 	let turn = 0;
+	let round = 0;
 
 	for (const pe of projection.entries) {
 		// Summaries and custom messages also open a turn, matching pi's compaction accounting.
 		if (pe.messages.some((m) => m.role === "user" || m.role === "compactionSummary" || m.role === "branchSummary" || m.role === "custom")) turn++;
 		for (const m of pe.messages) {
 			const { total, split } = splitMessage(m);
+			if (m.role === "assistant") round++;
 			const info: MsgInfo = {
 				entryId: pe.sourceEntry.id,
 				role: m.role,
 				message: m,
 				turn,
 				age: 0,
+				roundAge: round, // absolute here, made relative below
 				tokens: total,
 				split,
 				digest: "",
@@ -467,7 +485,10 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 	}
 
 	const currentTurn = turn;
-	for (const info of infos) info.age = currentTurn - info.turn;
+	for (const info of infos) {
+		info.age = currentTurn - info.turn;
+		info.roundAge = round - info.roundAge;
+	}
 
 	const anchorIndex = infos.findLastIndex((info) => hasValidUsage(info.message));
 	const anchorUsage = anchorIndex >= 0 ? infos[anchorIndex].message.usage! : null;
@@ -503,7 +524,7 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 	const supersededIds = new Set(reclaimable.superseded.map((i) => i.entryId));
 	for (const info of infos) {
 		if (info.role !== "toolResult" || !info.toolName || !STALE_TOOLS.has(info.toolName)) continue;
-		if (info.age < staleMinAge || info.tokens < STALE_MIN_TOKENS) continue;
+		if (!isOld(info, policy) || info.tokens < STALE_MIN_TOKENS) continue;
 		if (supersededIds.has(info.entryId)) continue;
 		reclaimable.stale.push(info);
 	}
@@ -511,23 +532,28 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 	const stubbedIds = new Set([...reclaimable.superseded, ...reclaimable.stale].map((i) => i.entryId));
 	for (const info of infos) {
 		if (info.role !== "toolResult" || !info.toolName) continue;
-		if (info.age < staleMinAge || stubbedIds.has(info.entryId)) continue;
+		if (!isOld(info, policy) || stubbedIds.has(info.entryId)) continue;
 		if (info.alreadyStubbed || info.tokens >= STALE_MIN_TOKENS) continue;
-		if (!info.assistant || info.assistant.age < staleMinAge) continue;
+		if (!info.assistant || !isOld(info.assistant, policy)) continue;
 		reclaimable.episodes.push({ result: info, assistant: info.assistant });
 	}
 
 	const newestAssistantIndex = infos.findLastIndex((info) => info.role === "assistant");
+	// Providers expect reasoning to be replayed while a tool loop is still running, so
+	// the round window never strips thinking from the current turn, directly or through
+	// a pruned referent.
 	const prunedToolEntryIds = new Set([
-		...stubbedIds,
-		...reclaimable.episodes.map((e) => e.result.entryId),
+		...supersededIds,
+		...[...reclaimable.stale, ...reclaimable.episodes.map((e) => e.result)]
+			.filter((info) => info.age > 0)
+			.map((info) => info.entryId),
 	]);
 
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (info.role !== "assistant" || i === newestAssistantIndex) continue;
 		if (info.split.thinking / 4 < THINK_MIN_TOKENS) continue;
-		if (info.age < staleMinAge) {
+		if (info.age === 0 || !isOld(info, policy)) {
 			// Thinking whose referents are pruned is eligible at any age.
 			const hasPrunedReferent = blocks(info.message)
 				.filter(isToolCall)
@@ -543,7 +569,7 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 
 	const argsByEntry = new Map<string, { entryId: string; callIds: string[]; tokens: number }>();
 	for (const info of infos) {
-		if (info.role !== "assistant" || info.age < staleMinAge) continue;
+		if (info.role !== "assistant" || !isOld(info, policy)) continue;
 		let tokens = 0;
 		const callIds: string[] = [];
 		for (const call of blocks(info.message).filter(isToolCall)) {
@@ -581,7 +607,7 @@ export function buildAnalysis(projection: Projection, opts: { protectTurns?: num
 		});
 	}
 
-	return { infos, currentTurn, protectTurns, staleMinAge, anchor, estTotal, total, reclaimable, compactions };
+	return { infos, currentTurn, protectTurns, protectRounds, staleMinAge, anchor, estTotal, total, reclaimable, compactions };
 }
 
 const fmt = (n: number): string => Math.round(n).toLocaleString("en-US");
@@ -592,6 +618,13 @@ function formatPruneStats(stats: PruneStats, prefix = "lifetime"): string | null
 	if (stats.batches === 0) return null;
 	const split = stats.auto > 0 ? ` (${stats.manual > 0 ? `${stats.manual} manual, ` : ""}${stats.auto} auto)` : "";
 	return `${prefix}: ~${fmt(stats.netTokens)} tok pruned across ${stats.batches} batch${stats.batches === 1 ? "" : "es"}${split}`;
+}
+
+const plural = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? "" : "s"}`;
+
+function protectText(policy: { protectTurns: number; protectRounds?: number }): string {
+	const turns = plural(policy.protectTurns, "turn");
+	return policy.protectRounds === undefined ? turns : `${turns}, at most ${plural(policy.protectRounds, "round")}`;
 }
 
 function formatConfigLine(config: PruneConfig, path: string): string {
@@ -606,7 +639,7 @@ function formatConfigLine(config: PruneConfig, path: string): string {
 		autoText = parts.join(" · ");
 	}
 	const alertText = config.alertPercent === undefined ? "off" : `${config.alertPercent}%`;
-	return `auto-prune: ${autoText} · alert: ${alertText} · config: ${path}`;
+	return `auto-prune: ${autoText} · protect: ${protectText(config)} · alert: ${alertText} · config: ${path}`;
 }
 
 function bar(tokens: number, max: number, width = 30): string {
@@ -632,12 +665,13 @@ export function planCategoryRows(plan: PrunePlan): PruneCategoryRow[] {
 	const argsTokens = args.reduce((s, e) => s + (e.argsTokens ?? e.tokens), 0);
 	const episodeResults = edits.filter((e) => e.kind === "episode-stub");
 	const rows: PruneCategoryRow[] = [];
+	const age = `age ≥ ${plan.staleMinAge}t${plan.protectRounds === undefined ? "" : ` or ≥ ${plan.protectRounds}r`}`;
 	if (superseded.length > 0) rows.push({ label: "superseded reads", count: superseded.length, tokens: sum(superseded), note: "re-read later; any age" });
-	if (stale.length > 0) rows.push({ label: "stale read/bash", count: stale.length, tokens: sum(stale), note: `age ≥ ${plan.staleMinAge}t, ≥ ${STALE_MIN_TOKENS} tok each` });
-	if (thinking.length > 0) rows.push({ label: "assistant thinking", count: thinking.length, tokens: thinkingTokens, note: `age ≥ ${plan.staleMinAge}t or referent pruned` });
-	if (args.length > 0) rows.push({ label: "tool call args", count: args.length, tokens: argsTokens, note: `age ≥ ${plan.staleMinAge}t, ≥ ${ARGS_MIN_TOKENS} tok per call` });
+	if (stale.length > 0) rows.push({ label: "stale read/bash", count: stale.length, tokens: sum(stale), note: `${age}, ≥ ${STALE_MIN_TOKENS} tok each` });
+	if (thinking.length > 0) rows.push({ label: "assistant thinking", count: thinking.length, tokens: thinkingTokens, note: `${age} or referent pruned` });
+	if (args.length > 0) rows.push({ label: "tool call args", count: args.length, tokens: argsTokens, note: `${age}, ≥ ${ARGS_MIN_TOKENS} tok per call` });
 	if (episodeResults.length > 0) {
-		rows.push({ label: "small episodes", count: episodeResults.length, tokens: sum(episodeResults), note: `age ≥ ${plan.staleMinAge}t, < ${STALE_MIN_TOKENS} tok, stubbed in place` });
+		rows.push({ label: "small episodes", count: episodeResults.length, tokens: sum(episodeResults), note: `${age}, < ${STALE_MIN_TOKENS} tok, stubbed in place` });
 	}
 	return rows;
 }
@@ -671,7 +705,7 @@ function categoryLines(a: Analysis): string[] {
 		name === "read" || name === "bash" || name === "edit" || name === "write" ? `${name} results` : "other tools";
 
 	for (const info of a.infos) {
-		const young = info.age <= a.protectTurns;
+		const young = !isOld(info, a);
 		const add = (label: string, tokens: number) => {
 			const category = slot(label);
 			category.tokens += tokens;
@@ -707,7 +741,7 @@ function categoryLines(a: Analysis): string[] {
 
 function reclaimableLines(a: Analysis, plan: PrunePlan, full: boolean): string[] {
 	const reclaimable = a.reclaimable;
-	const lines = ["", `reclaimable preview (policy: protect ${a.protectTurns} turns)`];
+	const lines = ["", `reclaimable preview (policy: protect ${protectText(a)})`];
 	if (plan.edits.length === 0) {
 		lines.push("  nothing eligible — context is lean under current policy");
 		return lines;
@@ -751,10 +785,13 @@ function recencyLines(a: Analysis): string[] {
 	const recent = band(0, a.protectTurns);
 	const middle = band(a.protectTurns + 1, 9);
 	const old = band(10, Infinity);
+	const rounds = a.protectRounds;
+	const inRounds = rounds === undefined ? 0 : a.infos.filter((i) => !isOld(i, a)).reduce((s, i) => s + i.tokens, 0);
 	return [
 		"",
 		"recency bands",
-		`  ages 0-${a.protectTurns}t (protected)  ${fmt(recent).padStart(9)} tok ${pct(recent, a.estTotal).padStart(4)}`,
+		...(rounds === undefined ? [] : [`  newest ${rounds}r (protected) ${fmt(inRounds).padStart(9)} tok ${pct(inRounds, a.estTotal).padStart(4)}`]),
+		`  ages 0-${a.protectTurns}t ${rounds === undefined ? "(protected)" : "           "}  ${fmt(recent).padStart(9)} tok ${pct(recent, a.estTotal).padStart(4)}`,
 		`  ages ${a.protectTurns + 1}-9t           ${fmt(middle).padStart(9)} tok ${pct(middle, a.estTotal).padStart(4)}`,
 		`  ages 10t+             ${fmt(old).padStart(9)} tok ${pct(old, a.estTotal).padStart(4)}`,
 	];
@@ -823,6 +860,7 @@ export interface PrunePlan {
 	grossTokens: number;
 	netTokens: number;
 	staleMinAge: number;
+	protectRounds?: number;
 }
 
 export type RawContentGetter = (targetId: string) => unknown;
@@ -979,9 +1017,10 @@ export function buildPrunePlan(analysis: Analysis, getRawContent: RawContentGett
 		grossTokens,
 		netTokens,
 		staleMinAge: analysis.staleMinAge,
+		protectRounds: analysis.protectRounds,
 	};
 	plan.summaryLines = [
-		`policy: ${plan.staleMinAge}-turn window on everything · absolute axe on superseded reads`,
+		`policy: protect ${protectText(analysis)} · absolute axe on superseded reads`,
 		...prunePreviewLines(plan, grossTokens, coherenceNote).slice(0, -1),
 		`~${fmt(netTokens)} tok pruned`,
 	];
@@ -1216,10 +1255,10 @@ export default function (pi: ExtensionAPI) {
 		// The projection walk is the expensive part of every decision. Any session
 		// mutation appends a branch entry, so branch length plus the protect window
 		// is a cheap and complete invalidation key.
-		const key = `${config.protectTurns}:${sm.getBranch().length}`;
+		const key = `${config.protectTurns}:${config.protectRounds ?? ""}:${sm.getBranch().length}`;
 		if (planCache && planCache.key === key && planCache.sm === sm) return planCache;
 		const projection = ctx.sessionManager.buildSessionProjection() as unknown as Projection;
-		const analysis = buildAnalysis(projection, { protectTurns: config.protectTurns });
+		const analysis = buildAnalysis(projection, { protectTurns: config.protectTurns, protectRounds: config.protectRounds });
 		const projected = new Map((projection.entries as ProjectedEntry[]).map((pe) => [pe.sourceEntry.id, pe.messages?.[0]?.content]));
 		const plan = buildPrunePlan(analysis, rawContent(sm), (id) => projected.get(id));
 		planCache = { key, analysis, plan, sm };
@@ -1446,7 +1485,7 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			if (ctx.hasUI) {
-				const ok = await ctx.ui.confirm(`Apply /prune? (${analysis.protectTurns}-turn window · absolute axe on superseded reads)`, plan.summaryLines.join("\n"));
+				const ok = await ctx.ui.confirm(`Apply /prune? (protect ${protectText(analysis)} · absolute axe on superseded reads)`, plan.summaryLines.join("\n"));
 				if (!ok) return;
 			}
 			const result = applyPrunePlan(sm, plan);
@@ -1540,6 +1579,7 @@ export default function (pi: ExtensionAPI) {
 				: "off";
 			const options = [
 				`Protect turns: ${config.protectTurns}`,
+				`Protect rounds: ${config.protectRounds ?? "off"}`,
 				`Alert percent: ${config.alertPercent === undefined ? "off" : `${config.alertPercent}%`}`,
 				`Auto-prune: ${autoText}`,
 				...(auto ? ["Edit auto-prune fields"] : []),
@@ -1564,6 +1604,22 @@ export default function (pi: ExtensionAPI) {
 					continue;
 				}
 				savePatch([{ key: "protectTurns", value }], `protectTurns set to ${value}`);
+				continue;
+			}
+
+			if (choice.startsWith("Protect rounds:")) {
+				const text = await ask("Protect rounds (1-1000, off disables)", String(config.protectRounds ?? "off"), "off");
+				if (text === undefined || text === "") continue;
+				if (text.toLowerCase() === "off" || text.toLowerCase() === "null") {
+					savePatch([{ key: "protectRounds", value: null }], "protectRounds disabled");
+					continue;
+				}
+				const value = Number(text);
+				if (!Number.isInteger(value)) {
+					ctx.ui.notify("protectRounds must be an integer from 1 to 1000 or off", "error");
+					continue;
+				}
+				savePatch([{ key: "protectRounds", value }], `protectRounds set to ${value}`);
 				continue;
 			}
 

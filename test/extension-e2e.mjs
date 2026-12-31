@@ -296,6 +296,42 @@ check(
 	`first=${firstAttempt?.entries?.length ?? 0} second=${secondAttempt?.entries?.length ?? 0}`,
 );
 
+// --- protectRounds: context trigger prunes in the middle of a single prompt ---
+const smRounds = SessionManager.inMemory();
+smRounds.appendMessage({ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 });
+for (let n = 1; n <= 4; n++) {
+	smRounds.appendMessage({
+		role: "assistant", content: [{ type: "toolCall", id: `c${n}`, name: "bash", arguments: { command: "ls" } }],
+		api: "test", provider: "test", model: "test-model", stopReason: "toolUse", timestamp: n * 2,
+		usage: { input: 40000, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 40000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+	});
+	smRounds.appendMessage({ role: "toolResult", toolCallId: `c${n}`, toolName: "bash", content: [{ type: "text", text: `${n}`.repeat(4000) }], isError: false, timestamp: n * 2 + 1 });
+}
+const roundsCtx = { ...cmdCtx, sessionManager: smRounds, getContextUsage: () => ({ tokens: 40000, contextWindow: 200000, percent: 20 }) };
+const roundsRaw = { protectTurns: 1, alertPercent: null, autoPrune: { contextPercent: 15, minReclaimableTokens: 1, cooldownMinutes: 0 } };
+fs.writeFileSync(configFilePath, JSON.stringify(roundsRaw));
+handlers.session_start({}, roundsCtx);
+check("without protectRounds a long prompt is not pruned", (await handlers.turn_end({ outcome: "completed" }, roundsCtx)) === undefined);
+await commands["prune-config"].handler("protectRounds=2", roundsCtx);
+const roundsTurn = await handlers.turn_end({ outcome: "completed" }, roundsCtx);
+check("protectRounds prunes old rounds mid-prompt", roundsTurn?.entries?.filter((d) => d.type === "context_edit").length === 2, `entries=${roundsTurn?.entries?.length ?? 0}`);
+for (const draft of roundsTurn?.entries ?? []) {
+	if (draft.type === "custom") smRounds.appendCustomEntry(draft.customType, draft.data);
+	else smRounds.appendContextEdit(draft.targetId, draft.replacement);
+}
+const roundTexts = smRounds.buildSessionProjection().entries.flatMap((p) => p.messages).filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m.content));
+check("only the newest rounds keep their output", roundTexts.map((t) => t.includes("elided by /prune")).join() === "true,true,false,false", roundTexts.map((t) => t.length).join());
+check("already pruned rounds are not pruned again", (await handlers.turn_end({ outcome: "completed" }, roundsCtx)) === undefined);
+
+let roundsStep = 0;
+const roundsScript = [{ select: "Protect rounds: 2" }, { input: "off" }, { select: "Done" }];
+await commands["prune-config"].handler("", {
+	...roundsCtx,
+	hasUI: true,
+	ui: { ...cmdCtx.ui, select: async () => roundsScript[roundsStep++]?.select, input: async () => roundsScript[roundsStep++]?.input },
+});
+check("wizard turns protectRounds off", JSON.parse(fs.readFileSync(configFilePath, "utf8")).protectRounds === null);
+
 // --- plan cache ---
 const cacheSession = tmpPath("pi-prune-extension-cache.jsonl");
 fs.copyFileSync(join(TMPDIR, "pi-prune-fixture.jsonl"), cacheSession);

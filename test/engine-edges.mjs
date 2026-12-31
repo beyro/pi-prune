@@ -143,6 +143,41 @@ const supersededProj = (chars) => projection([
 check("superseded boundary includes exactly 100 tok", buildAnalysis(supersededProj(400), { protectTurns: 1 }).reclaimable.superseded.length === 1);
 check("superseded boundary excludes 99 tok", buildAnalysis(supersededProj(396), { protectTurns: 1 }).reclaimable.superseded.length === 0);
 
+// --- round window: one long prompt, one tool round per assistant response ---
+const onePrompt = projection([
+	user("a"),
+	...[1, 2, 3, 4].flatMap((n) => [
+		assistant([thinking(800), call(`c${n}`, "bash", { command: "x".repeat(400) })]),
+		result(`c${n}`, "bash", "x".repeat(n === 1 ? 40 : 1600)),
+	]),
+]);
+const noRounds = buildAnalysis(onePrompt, { protectTurns: 0 });
+check("without protectRounds the current prompt is untouched", noRounds.reclaimable.total === 0);
+const rounds = buildAnalysis(onePrompt, { protectTurns: 2, protectRounds: 2 });
+const ids = (list) => list.map((i) => i.entryId).join(",");
+check("old rounds of the current prompt are stale, the newest N are kept", ids(rounds.reclaimable.stale) === "e4", ids(rounds.reclaimable.stale));
+check("old small results become episodes", rounds.reclaimable.episodes.map((x) => x.result.entryId).join(",") === "e2");
+check("args clear in old rounds only", ids(rounds.reclaimable.args) === "e1,e3", ids(rounds.reclaimable.args));
+check("round window never strips current-turn thinking", rounds.reclaimable.thinking.length === 0);
+const roundPlan = buildPrunePlan(rounds, (id) => contentOf(onePrompt, id), (id) => contentOf(onePrompt, id));
+check("args edits keep thinking and the call id", (() => {
+	const content = roundPlan.edits.find((x) => x.targetId === "e3")?.replacement?.content;
+	return content?.some((b) => b.type === "thinking") && content.some((b) => b.type === "toolCall" && b.id === "c2");
+})());
+check("protectRounds=1 still keeps the newest round", ids(buildAnalysis(onePrompt, { protectRounds: 1 }).reclaimable.stale) === "e4,e6");
+const parallel = projection([
+	user("a"),
+	assistant([call("p1", "bash"), call("p2", "bash")]),
+	result("p1", "bash", "x".repeat(1600)),
+	result("p2", "bash", "x".repeat(1600)),
+	assistant([call("p3", "bash")]),
+	result("p3", "bash", "x".repeat(1600)),
+]);
+check("a parallel batch ages as one round", ids(buildAnalysis(parallel, { protectRounds: 1 }).reclaimable.stale) === "e2,e3");
+const earlier = projection([user("a"), assistant([thinking(800)]), user("b"), assistant([]), assistant([])]);
+check("round window strips thinking from earlier turns", ids(buildAnalysis(earlier, { protectRounds: 2 }).reclaimable.thinking) === "e1");
+check("report names the round window", formatReport(rounds, { full: true, plan: roundPlan }).some((l) => l.includes("at most 2 rounds")));
+
 // --- plan edge cases ---
 const missingRaw = buildPrunePlan(
 	analysisOf({ stale: [info({ entryId: "s1", role: "toolResult", toolName: "read", tokens: 400, split: { text: 400, thinking: 0, toolArgs: 0, images: 0 }, digest: "/tmp/a" })] }),
